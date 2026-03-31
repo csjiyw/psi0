@@ -10,6 +10,6 @@ python src/psi/deploy/psi_serve_rtc-trainingtimertc.py \
     --port 8014 \
     --action_exec_horizon 30 \
     --policy psi \
-    --rtc true \
+    --rtc \
     --run-dir=${CHECKPOINT_DIR} \
     --ckpt-step=${CHECKPOINT_STEP}
