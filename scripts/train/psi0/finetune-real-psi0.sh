@@ -1,9 +1,9 @@
 #!/bin/bash
 
 export OMP_NUM_THREADS=32
-export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
+export CUDA_VISIBLE_DEVICES=0 #${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
 
-source .venv-psi/bin/activate
+# source .venv-psi/bin/activate
 
 NPROC_PER_NODE=$(echo $CUDA_VISIBLE_DEVICES | tr ',' '\n' | wc -l)
 ulimit -n 65535
@@ -30,7 +30,7 @@ finetune_real_psi0_config \
 --train.name=finetune \
 --train.data_parallel=ddp \
 --train.mixed_precision=bf16 \
---train.train_batch_size=16 \
+--train.train_batch_size=1 \
 --train.max_checkpoints_to_keep=5 \
 --train.gradient_accumulation_steps=1 \
 --train.learning_rate=1e-4 \
@@ -44,7 +44,7 @@ finetune_real_psi0_config \
 --train.lr_scheduler_type=cosine \
 --train.lr_scheduler_kwargs.weight_decay=1e-6 \
 --train.lr_scheduler_kwargs.betas 0.95 0.999 \
---log.report_to=wandb \
+--log.report_to=tensorboard \
 --data.root_dir=real \
 --data.train_repo_ids=$task \
 --data.transform.repack.pad-action-dim=36 \
@@ -60,8 +60,8 @@ finetune_real_psi0_config \
 --data.transform.model.img-aug \
 --data.transform.model.resize.size 240 320 \
 --data.transform.model.center_crop.size 240 320 \
---model.model_name_or_path=/hfm/cache/checkpoints/psi0/pre.fast.1by1.2601091803.ckpt.ego200k.he30k \
---model.pretrained-action-header-path=/hfm/cache/checkpoints/psi0/postpre.1by1.pad36.2601131206.ckpt.he30k \
+--model.model_name_or_path=/workspace/data/cache/checkpoints/psi0/pre.fast.1by1.2601091803.ckpt.ego200k.he30k \
+--model.pretrained-action-header-path=/workspace/data/cache/checkpoints/psi0/postpre.1by1.pad36.2601131206.ckpt.he30k \
 --model.noise-scheduler=flow \
 --model.train-diffusion-steps=1000 \
 --model.n_conditions=0 \
