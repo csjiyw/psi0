@@ -30,6 +30,214 @@ class LerobotRepackTransform(RepackTransform):
     def delta_timestamps(self, fps: int) -> dict[str, list[float]]:
         ...  
 
+
+
+class A2DLerobotRepackTransform(LerobotRepackTransform):
+    """Base LeRobot repack transform for extracting state, actions, and images"""
+    # dataset_name: str = "lerobot"
+    num_past_frames: int = 0
+    # action_chunk_size: int = 16
+    
+    # Image keys to extract from observation.images
+    image_keys: List[str] = Field(default_factory=lambda: ["observation.images.head"])
+    
+    # State and action keys
+    state_key: str = "observation.state"
+    action_key: str = "action"
+    task_key: str = "task"
+    
+    # Padding dimensions
+    # pad_action_dim: int | None = None
+    # pad_state_dim: int | None = None
+
+    """G1-specific LeRobot repack transform for extracting state, actions, and images"""
+    dataset_name: str = "a2d_lerobot"
+    action_chunk_size: int = 16
+    pad_action_dim: int = 22
+    pad_state_dim: int = 27  
+
+    def delta_timestamps(self, fps: int) -> dict[str, list[float]]:
+        delta = {}
+        # Image timestamps
+        for image_key in self.image_keys:
+            delta[image_key] = [-t / fps for t in range(self.num_past_frames, -1, -1)]
+        
+        # State timestamps
+        delta[self.state_key] = [-t / fps for t in range(self.num_past_frames, -1, -1)]
+        
+        # Action timestamps
+        delta[self.action_key] = [t / fps for t in range(self.action_chunk_size)]
+        
+        return delta
+    
+    def __call__(self, data: dict[str, Any], **kwargs) -> dict[str, Any]:
+        import torch
+        from PIL import Image
+        
+        # Extract state
+        state = data[self.state_key]
+        if isinstance(state, torch.Tensor):
+            state = state.cpu().numpy()
+        state = np.array(state, dtype=np.float32)
+        
+        # Ensure state is 2D: (T, D)
+        if state.ndim == 1:
+            state = state.reshape(1, -1)
+        elif state.ndim == 2 and state.shape[0] == 1:
+            pass  # Already (1, D)
+        elif state.ndim == 2 and state.shape[1] == 1:
+            state = state.squeeze(1)
+            state = state.reshape(1, -1)
+        
+        # Extract actions
+        action = data[self.action_key]
+        if isinstance(action, torch.Tensor):
+            action = action.cpu().numpy()
+        action = np.array(action, dtype=np.float32)
+        
+        # Extract images and convert to PIL
+        observations = []
+        for image_key in self.image_keys:
+            if image_key not in data:
+                continue
+            img = data[image_key]
+            if isinstance(img, torch.Tensor):
+                img = img.cpu().numpy()
+            img = np.array(img)
+            
+            # Convert from C,H,W to H,W,C if needed
+            if img.ndim == 3 and img.shape[0] == 3:
+                img = np.transpose(img, (1, 2, 0))
+            
+            # Convert float [0,1] to uint8 [0,255] if needed
+            if img.dtype == np.float32 or img.dtype == np.float64:
+                if img.max() <= 1.0:
+                    img = (img * 255).astype(np.uint8)
+                elif img.max() <= 255:
+                    img = img.astype(np.uint8)
+            
+            observations.append(Image.fromarray(img))
+        
+        # Create action mask from action_is_pad if available
+        if "action_is_pad" in data:
+            action_is_pad = data["action_is_pad"]
+            if isinstance(action_is_pad, torch.Tensor):
+                action_is_pad = action_is_pad.cpu().numpy()
+            action_is_pad = np.array(action_is_pad, dtype=bool)
+            # Invert: True means valid (not padded)
+            mask = ~action_is_pad
+            # Expand to (T, D) if needed
+            if mask.ndim == 1 and action.ndim == 2:
+                mask = np.repeat(mask[:, None], action.shape[1], axis=1)
+        else:
+            mask = np.ones_like(action, dtype=bool)
+        
+        # Extract task/instruction
+        instruction = data.get(self.task_key, "")
+        if isinstance(instruction, bytes):
+            instruction = instruction.decode("utf-8")
+        instruction = str(instruction).lower().strip()
+        
+        return {
+            "observations": observations,
+            "states": state,
+            "actions": action,
+            "instruction": instruction,
+            "dataset": self.dataset_name,
+            "actions_mask": mask,
+        }
+
+
+class A2DLerobotTestMixRepackTransform(A2DLerobotRepackTransform):
+    """
+    G1 v21 repack for G1+A2D mix — aligns to 20-dim state.
+
+    State:  27→20 (drop x,y,z,qx,qy,qz,qw at indices 20-26)
+    Action: 22→22 (keep all incl. v,w velocity)
+    """
+    dataset_name: str = "a2d_lerobot_test_mix"
+    pad_action_dim: int = 22
+    pad_state_dim: int = 20
+
+    def __call__(self, data: dict[str, Any], **kwargs) -> dict[str, Any]:
+        result = super().__call__(data, **kwargs)
+
+        # Drop state dims 20-26 (x,y,z,qx,qy,qz,qw): (1,27) → (1,20)
+        state = result["states"]
+        if state.shape[-1] > 20:
+            result["states"] = state[:, :20]
+
+        return result
+
+
+class A2DEgoDexRepackTransform(RepackTransform):
+    """
+    EgoDex A2D repack for G1+A2D mix — aligns action to 22-dim.
+
+    State:  20→20 (keep as-is)
+    Action: 20→22 (append [0, 0] for missing velocity v,w)
+    """
+    dataset_name: str = "a2d_egodex"
+    pad_action_dim: int | None = None
+    pad_state_dim: int | None = None
+
+    def __call__(self, data: dict[str, Any], **kwargs) -> dict[str, Any]:
+        states = data["states"]
+        actions = data["actions"]
+
+        # Pad state if needed
+        if self.pad_state_dim is not None and states.shape[-1] < self.pad_state_dim:
+            states, _ = pad_to_len(states, self.pad_state_dim)
+        elif self.pad_state_dim is None and states.shape[-1] != 20:
+            pass  # keep as-is
+
+        # Pad action from 20 to 22 by appending velocity zeros
+        if self.pad_action_dim is not None:
+            actions, mask = pad_to_len(actions, self.pad_action_dim)
+        else:
+            actions = actions.astype(np.float32)
+            # if actions.shape[-1] == 20:
+            #     # Append [0, 0] for missing velocity
+            #     zeros = np.zeros((*actions.shape[:-1], 2), dtype=np.float32)
+            #     actions = np.concatenate([actions, zeros], axis=-1)
+            mask = np.ones_like(actions, dtype=bool)
+
+        # Convert images to PIL
+        observations = [Image.fromarray(img[0]) for img in data["current_images"]]
+
+        return dict(
+            observations=observations,
+            states=states,
+            actions=actions,
+            instruction=data["instruction"].lower(),
+            dataset=data.get("dataset_name", self.dataset_name),
+            actions_mask=mask,
+        )
+
+
+class A2DMixedRepackTransform(RepackTransform):
+    """
+    Dispatches between G1 and A2D repackers based on dataset_name.
+    """
+    dataset_name: str = "a2d_mix"
+    stage: str = "posttrain"
+    action_chunk_size: int = 16
+    pad_action_dim: int = 22
+    pad_state_dim: int = 20
+    num_past_frames: int = 0
+
+    def model_post_init(self, __context: Any) -> None:
+        self._a2d_egodex_repacker = A2DEgoDexRepackTransform.model_validate(self.model_dump())
+        self._a2d_repacker = A2DLerobotTestMixRepackTransform.model_validate(self.model_dump())
+
+    def __call__(self, data: dict[str, Any], **kwargs) -> dict[str, Any]:
+        # Detect data format from keys
+        dataset_name = data.get("dataset", data.get("dataset_name", ""))
+        if dataset_name == self._a2d_repacker.dataset_name:
+            return self._a2d_repacker(data, **kwargs)
+        elif dataset_name == self._a2d_egodex_repacker.dataset_name:
+            return self._a2d_egodex_repacker(data, **kwargs)
+
 class ModelTransform(BaseModel):
     def __call__(self, data: dict[str, Any], no_aug: bool = False, **kwargs) -> dict[str, Any]:
         return data
@@ -49,7 +257,7 @@ class DataTransform(BaseModel):
         data = self.model(data, **kwargs)
         return data
     
-class EgodexRepackTransform(BaseModel):
+class EgodexRepackTransform(RepackTransform):
     dataset_name: str = "egodex"
     stage:str = "pretrain"  # "pretrain" or "postpre"
     pad_action_dim: int | None = None
@@ -887,6 +1095,52 @@ class Psi0ModelTransform(ModelTransform):
         )
         return inputs
 
+
+class Psi0ModelTransform2(ModelTransform):
+    resize: ResizeImage = Field(default_factory=lambda: ResizeImage(size=(224)))
+    center_crop: CenterCrop = Field(default_factory=lambda: CenterCrop(size=224))
+    color_jitter: ColorJitter = Field(default_factory=lambda: ColorJitter())
+    gaussian_noise: GaussianNoise = Field(default_factory=lambda: GaussianNoise(mean=0, std=3, prob_skip=0.1))
+    img_aug: bool = False
+    
+    # for mixed dataset with different image sizes
+    adaptive_resize: bool = False
+    img_sizes: dict[str, Any] = Field(default_factory=lambda: {
+        "egodex": [270, 480],
+        "he"    : [240, 320],
+    })
+
+    def __call__(
+        self, data: dict[str, Any], vlm_processor=None, no_aug=False, **kwargs
+    ) -> dict[str, Any]:
+        do_img_aug = False if no_aug else self.img_aug
+        if self.adaptive_resize:
+            assert data["dataset"] is not None
+            match data["dataset"]:
+                case "egodex":
+                    target_size = self.img_sizes["egodex"]
+                case "humanoid-everyday":
+                    target_size = self.img_sizes["he"]
+                case _:
+                    target_size = (256, 256)
+            resizer = ResizeImage(size=tuple(target_size))() # type: ignore
+            center_crop = CenterCrop(size=tuple(target_size))() # type: ignore
+        else:
+            resizer = self.resize()
+            center_crop = self.center_crop()
+            
+        t1 = v2.Compose([
+            resizer,
+            center_crop,
+            self.color_jitter() if do_img_aug else v2.Identity(),
+        ])
+
+        images = [t1(img) for img in data["observations"]]
+        data["images2"]=images
+
+        return data
+
+
 class ACTModelTransform(ModelTransform):
     resize: ResizeImage
     center_crop: CenterCrop
@@ -1000,9 +1254,136 @@ class DiffusionPolicyModelTransform(ModelTransform):
             action=data["actions"], #(Tp, Da)
             action_is_pad=action_is_pad,  # (Tp,), standardized: True=padded, False=original
         )
+
+
+# ============================================================================
+# G1-Specific Transform Classes (Added for LeRobot G1 support)
+# ============================================================================
+
+class A2DLerobotActionStateTransform(ActionStateTransform):
+    """G1-specific action/state transform with bounds_q99 normalization"""
+    stat_path: str = ""
+    action_norm_type: str = "bounds_q99"
+
+    
+    def model_post_init(self, __context: Any) -> None:
+        # Skip parent model_post_init to avoid trying to load empty stat_path
+        # Stats will be loaded by G1LerobotDataConfig.load_g1_stats()
+        pass
+    
+    def populate_stats(self, stats: dict[str, Any]):
+        """Populate stats from LeRobot format (uses 'observation.state' and 'action' keys)"""
+        # Handle LeRobot stat key names
+        stat_state_key = self.stat_state_key
+        if stat_state_key not in stats and "observation.state" in stats:
+            stat_state_key = "observation.state"
+        elif stat_state_key not in stats and "state" in stats:
+            stat_state_key = "state"
         
-        # return {
-        #     "observation.images": processed_images,  # (To, C, H, W)
-        #     "observation.state": data["states"],  # (To, state_dim)
-        #     "action": data["actions"],  # (Tp, Da)
-        # }
+        # Handle action key variations
+        stat_action_key = self.stat_action_key
+        if stat_action_key not in stats and "actions" in stats:
+            stat_action_key = "actions"
+        
+        if self.action_norm_type == "bounds_q99":
+            self.action_min = stats[stat_action_key]["q01"]
+            self.action_max = stats[stat_action_key]["q99"]
+            if self.normalize_state:
+                self.state_min = stats[stat_state_key]["q01"]
+                self.state_max = stats[stat_state_key]["q99"]
+        elif self.action_norm_type == "bounds":
+            self.action_min = stats[stat_action_key]["min"]
+            self.action_max = stats[stat_action_key]["max"]
+            if self.normalize_state:
+                self.state_min = stats[stat_state_key]["min"]
+                self.state_max = stats[stat_state_key]["max"]
+        else:
+            raise ValueError(f"Unsupported action normalization type: {self.action_norm_type}")
+
+        if self.pad_action_dim is not None:
+            self.action_min = pad_to_len(np.array(self.action_min, dtype=np.float32), self.pad_action_dim, dim=0)[0].tolist()
+            self.action_max = pad_to_len(np.array(self.action_max, dtype=np.float32), self.pad_action_dim, dim=0)[0].tolist()
+
+        if self.pad_state_dim is not None and self.normalize_state:
+            self.state_min = pad_to_len(np.array(self.state_min, dtype=np.float32), self.pad_state_dim, dim=0)[0].tolist()
+            self.state_max = pad_to_len(np.array(self.state_max, dtype=np.float32), self.pad_state_dim, dim=0)[0].tolist()
+
+
+class A2DMixActionStateTransform(A2DLerobotActionStateTransform):
+    """G1+A2D mix action/state transform — loads LeRobot stats, drops state dims 20-26"""
+    # pad_action_dim: int = 22
+    # pad_state_dim: int = 20  # 27→20: drop x,y,z,qx,qy,qz,qw
+
+    def populate_stats(self, stats: dict[str, Any]):
+        """Populate stats from LeRobot format — drop state dims 20-26 for 20-dim alignment"""
+        # Handle LeRobot stat key names
+        stat_state_key = self.stat_state_key
+        if stat_state_key not in stats and "observation.state" in stats:
+            stat_state_key = "observation.state"
+        elif stat_state_key not in stats and "state" in stats:
+            stat_state_key = "state"
+
+        # Handle action key variations
+        stat_action_key = self.stat_action_key
+        if stat_action_key not in stats and "actions" in stats:
+            stat_action_key = "actions"
+
+        if self.action_norm_type == "bounds_q99":
+            self.action_min = stats[stat_action_key]["q01"]
+            self.action_max = stats[stat_action_key]["q99"]
+            if self.normalize_state:
+                state_q01 = stats[stat_state_key]["q01"]
+                state_q99 = stats[stat_state_key]["q99"]
+                # Drop dims 20-26 (x,y,z,qx,qy,qz,qw): 27→20
+                state_q01_arr = np.array(state_q01)
+                state_q99_arr = np.array(state_q99)
+                if state_q01_arr.shape[-1] == 27:
+                    state_q01_arr = state_q01_arr[..., :20]
+                    state_q99_arr = state_q99_arr[..., :20]
+                self.state_min = state_q01_arr.tolist()
+                self.state_max = state_q99_arr.tolist()
+        elif self.action_norm_type == "bounds":
+            self.action_min = stats[stat_action_key]["min"]
+            self.action_max = stats[stat_action_key]["max"]
+            if self.normalize_state:
+                state_min = stats[stat_state_key]["min"]
+                state_max = stats[stat_state_key]["max"]
+                state_min_arr = np.array(state_min)
+                state_max_arr = np.array(state_max)
+                if state_min_arr.shape[-1] == 27:
+                    state_min_arr = state_min_arr[..., :20]
+                    state_max_arr = state_max_arr[..., :20]
+                self.state_min = state_min_arr.tolist()
+                self.state_max = state_max_arr.tolist()
+        else:
+            raise ValueError(f"Unsupported action normalization type: {self.action_norm_type}")
+
+        if self.pad_action_dim is not None:
+            self.action_min = pad_to_len(np.array(self.action_min, dtype=np.float32), self.pad_action_dim, dim=0)[0].tolist()
+            self.action_max = pad_to_len(np.array(self.action_max, dtype=np.float32), self.pad_action_dim, dim=0)[0].tolist()
+
+        if self.pad_state_dim is not None and self.normalize_state:
+            self.state_min = pad_to_len(np.array(self.state_min, dtype=np.float32), self.pad_state_dim, dim=0)[0].tolist()
+            self.state_max = pad_to_len(np.array(self.state_max, dtype=np.float32), self.pad_state_dim, dim=0)[0].tolist()
+
+
+# class G1Psi0ModelTransform(Psi0ModelTransform):
+#     img_aug: bool = False
+    
+#     def __call__(
+#         self, data: dict[str, Any], vlm_processor=None, no_aug=False, **kwargs
+#     ) -> dict[str, Any]:
+#         # If no vlm_processor, just pass through with basic transforms
+#         if vlm_processor is None:
+#             return {
+#                 "raw_actions": data.get("raw_actions", data["actions"]),
+#                 "actions": data["actions"],
+#                 "states": data["states"],
+#                 "observations": data["observations"],
+#                 "instruction": data["instruction"],
+#                 "dataset": data.get("dataset", "unknown"),
+#                 "actions_mask": data.get("actions_mask"),
+#             }
+        
+#         # Call parent implementation
+#         return super().__call__(data, vlm_processor=vlm_processor, no_aug=no_aug, **kwargs)

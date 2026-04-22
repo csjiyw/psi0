@@ -31,8 +31,8 @@ class LerobotDataConfig(DataConfig):
             fpath = resolve_data_path(
                 Path(self.root_dir) / self.train_repo_ids[0] / self.transform.field.stat_path
             )
-            if not os.path.exists(fpath):
-                return self
+            # if not os.path.exists(fpath):
+            #     return self
             with open(fpath, "r") as f:
                 stats = json.load(f)
                 self.transform.field.populate_stats(stats)
