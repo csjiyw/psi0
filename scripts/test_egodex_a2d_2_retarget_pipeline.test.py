@@ -8,6 +8,11 @@ Tests the full transform chain via EgoDexA2DRetargetDataConfig:
   3. Transformed data value correctness (shapes, ranges, no NaN/Inf)
 """
 
+
+import os
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["HF_HOME"] = "/huggingface/huggingface"
+
 import json
 import sys
 from pathlib import Path
